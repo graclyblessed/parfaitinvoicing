@@ -22,7 +22,7 @@ const CATEGORY_TO_LIASSE: Record<string, {
   'Téléphone et internet': { field: 'servicesExterieurs', section: 'charge', line2033: '2033-D G' },
   'Frais bancaires': { field: 'servicesExterieurs', section: 'charge', line2033: '2033-D G' },
   'Frais de déplacement': { field: 'servicesExterieurs', section: 'charge', line2033: '2033-D G' },
-  'Formation': { field: 'servicesExterieur', section: 'charge', line2033: '2033-D G' },
+  'Formation': { field: 'servicesExterieurs', section: 'charge', line2033: '2033-D G' },
   'Publicité & Marketing': { field: 'servicesExterieurs', section: 'charge', line2033: '2033-D G' },
   'Publicité et marketing': { field: 'servicesExterieurs', section: 'charge', line2033: '2033-D G' },
   'Publicité et Marketing': { field: 'servicesExterieurs', section: 'charge', line2033: '2033-D G' },
@@ -52,7 +52,8 @@ const CATEGORY_TO_LIASSE: Record<string, {
   // but without receipts, the DGFiP can reject the deduction + apply 40% penalty (art. 1729 CGI).
   // Safer to treat as non-deductible to avoid audit risk. Bénéfice is already a déficit (-972€).
   'Retrait espèces': { field: 'nonDeductible', section: 'charge' },
-  'Non catégorisé': { field: 'autresCharges', section: 'charge', line2033: '2033-D G' },
+  // Uncategorised expenses are still real charges: count them (they were dropped before)
+  'Non catégorisé': { field: 'servicesExterieurs', section: 'charge', line2033: '2033-D G' },
 
   // EXCLUDED from liasse (financial movements, not income/expense)
   // Loans received/repaid are balance sheet items (2033-A), not P&L items (2033-B)
@@ -243,6 +244,8 @@ export async function POST(request: NextRequest) {
     const categoryBreakdown: Record<string, { count: number; total: number; field: string }> = {}
     // Excluded transactions (loans, capital movements) — shown separately, not in P&L
     const excludedMovements: Array<{ category: string; amount: number; description: string; date: Date }> = []
+    // Expense categories with no explicit mapping: counted as charges (servicesExterieurs) and listed for review
+    const unmappedExpenses: Record<string, number> = {}
 
     // Process each transaction - convert TTC to HT for liasse fiscale
     // Using regime-aware toHT() — under franchise en base, amount is already HT
@@ -257,6 +260,9 @@ export async function POST(request: NextRequest) {
       // Check if this category should be EXCLUDED from the liasse P&L
       // (loans, capital movements, repayments — these are balance sheet items, not income/expense)
       const mapping = CATEGORY_TO_LIASSE[catName] || CATEGORY_TO_LIASSE['Non catégorisé']
+      if (t.type === 'expense' && (!CATEGORY_TO_LIASSE[catName] || catName === 'Non catégorisé')) {
+        unmappedExpenses[catName] = Math.round(((unmappedExpenses[catName] || 0) + amountHT) * 100) / 100
+      }
       if (mapping.exclude) {
         excludedMovements.push({
           category: catName,
@@ -325,8 +331,13 @@ export async function POST(request: NextRequest) {
     const previousLiasse = await db.liasseFiscale.findUnique({
       where: { year: targetYear - 1 }
     })
-    const deficitAnterieur = previousLiasse && previousLiasse.resultatNet < 0
-      ? Math.round(Math.abs(previousLiasse.resultatNet) * 100) / 100
+    // Losses carried forward = losses not yet used at the end of last year + last year's loss.
+    // Previously only last year's loss was carried, so older unused losses were forgotten.
+    const deficitAnterieur = previousLiasse
+      ? Math.round((
+          Math.max(0, (previousLiasse.deficitAnterieur || 0) - (previousLiasse.deficitUtilise || 0)) +
+          (previousLiasse.resultatNet < 0 ? Math.abs(previousLiasse.resultatNet) : 0)
+        ) * 100) / 100
       : 0
 
     // Calculate IS (Impôt sur les Sociétés) with deficit carry-forward
@@ -351,7 +362,9 @@ export async function POST(request: NextRequest) {
 
     const resultatNet = Math.round((resultatCourant - isAPayer) * 100) / 100
 
-    // Estimate cash position - fiscal year transactions only
+    // Cash position = opening cash (previous year's liasse) + all money in/out this fiscal year.
+    // Previously only this year's flows were counted and negatives were clamped to 0,
+    // so the bilan could not balance.
     const fiscalYearIncome = await db.transaction.aggregate({
       where: { type: 'income', date: { gte: startDate, lte: endDate } },
       _sum: { amount: true }
@@ -360,7 +373,24 @@ export async function POST(request: NextRequest) {
       where: { type: 'expense', date: { gte: startDate, lte: endDate } },
       _sum: { amount: true }
     })
-    const disponibilites = Math.round(((fiscalYearIncome._sum.amount || 0) - Math.abs(fiscalYearExpenses._sum.amount || 0)) * 100) / 100
+    const openingCash = previousLiasse?.disponibilites ?? 0
+    const disponibilites = Math.round((openingCash + (fiscalYearIncome._sum.amount || 0) - Math.abs(fiscalYearExpenses._sum.amount || 0)) * 100) / 100
+
+    // Equity carried over from previous years (report à nouveau = previous RAN + previous result)
+    const reportANouveau = previousLiasse
+      ? Math.round(((previousLiasse.reportANouveau || 0) + (previousLiasse.resultatNet || 0)) * 100) / 100
+      : 0
+    // Loans: borrowed minus repaid this year, added to last year's outstanding loans
+    const loansIn = excludedMovements.filter(m => m.category === 'Emprunts et prêts reçus').reduce((a, m) => a + m.amount, 0)
+    const loansOut = excludedMovements.filter(m => m.category === 'Remboursement emprunts').reduce((a, m) => a + m.amount, 0)
+    const emprunts = Math.round(((previousLiasse?.emprunts || 0) + loansIn - loansOut) * 100) / 100
+
+    const totalCapitauxPropres = Math.round((companyCapital + reportANouveau + resultatNet) * 100) / 100
+    const totalDettes = Math.round((emprunts + isAPayer) * 100) / 100
+    const totalPassif = Math.round((totalCapitauxPropres + totalDettes) * 100) / 100
+    // Gap between assets and liabilities: must be 0 before filing. A gap usually means
+    // dividends paid, cash withdrawals, unpaid invoices or supplier debts still need entering.
+    const ecartBilan = Math.round((disponibilites - totalPassif) * 100) / 100
 
     // Create or update liasse
     const liasse = await db.liasseFiscale.upsert({
@@ -377,23 +407,23 @@ export async function POST(request: NextRequest) {
         stocks: 0,
         creancesClients: 0,
         autresCreances: 0,
-        disponibilites: Math.max(0, disponibilites),
-        totalActifCirculant: Math.max(0, disponibilites),
-        totalActif: Math.max(0, disponibilites),
+        disponibilites,
+        totalActifCirculant: disponibilites,
+        totalActif: disponibilites,
         
         // Passif (Bilan)
         capital: companyCapital,
         reserves: 0,
-        reportANouveau: 0,
+        reportANouveau,
         resultatExercice: resultatNet,
-        totalCapitauxPropres: companyCapital + resultatNet,
-        emprunts: 0,
+        totalCapitauxPropres,
+        emprunts,
         dettesFournisseurs: 0,
         dettesFiscales: isAPayer,
         dettesSociales: 0,
         autresDettes: 0,
-        totalDettes: isAPayer,
-        totalPassif: companyCapital + resultatNet + isAPayer,
+        totalDettes,
+        totalPassif,
         
         // Compte de résultat
         chiffreAffaires: liasseData.chiffreAffaires,
@@ -455,15 +485,17 @@ export async function POST(request: NextRequest) {
       },
       update: {
         // Update all calculated values
-        disponibilites: Math.max(0, disponibilites),
-        totalActifCirculant: Math.max(0, disponibilites),
-        totalActif: Math.max(0, disponibilites),
+        disponibilites,
+        totalActifCirculant: disponibilites,
+        totalActif: disponibilites,
+        reportANouveau,
+        emprunts,
         resultatExercice: resultatNet,
-        totalCapitauxPropres: companyCapital + resultatNet,
+        totalCapitauxPropres,
         capital: companyCapital,
         dettesFiscales: isAPayer,
-        totalDettes: isAPayer,
-        totalPassif: companyCapital + resultatNet + isAPayer,
+        totalDettes,
+        totalPassif,
         chiffreAffaires: liasseData.chiffreAffaires,
         autresProduits: liasseData.autresProduits,
         totalProduits,
@@ -521,7 +553,10 @@ export async function POST(request: NextRequest) {
         deficitUtilise,
         baseImposableIS,
         disponibilites,
+        ecartBilan,
+        bilanEquilibre: ecartBilan === 0,
       },
+      unmappedExpenses,  // Expense categories with no explicit mapping — check where they belong
       categoryBreakdown,
       excludedMovements,  // Loans, capital movements — shown separately, not in P&L
     })
@@ -554,12 +589,16 @@ export async function PUT(request: NextRequest) {
                         (data.impotsTaxes || 0) + (data.dotationsAmort || 0) + (data.dotationsProvisions || 0) +
                         (data.chargesFinancieres || 0) + (data.chargesExceptionnelles || 0)
 
-    const resultatCourant = totalProduits - totalCharges
-    const resultatNet = resultatCourant + (data.resultatExceptionnel || 0) - (data.impotSurSocietes || 0)
+    const resultatCourant = Math.round((totalProduits - totalCharges) * 100) / 100
+    const resultatAvantIS = resultatCourant + (data.resultatExceptionnel || 0)
 
-    // BUG-013 FIX: Calculate IS on resultatCourant (before exceptionnel and IS), not resultatNet
+    // IS on the result after past losses (déficits reportables), like the POST does.
+    // Previously the PUT ignored deficits and computed resultatNet with the OLD IS value.
+    const deficitAnterieur = data.deficitAnterieur || 0
+    const resultatPositif = Math.max(0, resultatAvantIS)
+    const deficitUtilise = Math.round(Math.min(deficitAnterieur, resultatPositif) * 100) / 100
+    const baseImposableIS = Math.round((resultatPositif - deficitUtilise) * 100) / 100
     let isAPayer = 0
-    const baseImposableIS = Math.max(0, resultatCourant)
     if (baseImposableIS > 0) {
       if (baseImposableIS <= 42500) {
         isAPayer = Math.round(baseImposableIS * 0.15 * 100) / 100
@@ -567,6 +606,7 @@ export async function PUT(request: NextRequest) {
         isAPayer = Math.round((42500 * 0.15 + (baseImposableIS - 42500) * 0.25) * 100) / 100
       }
     }
+    const resultatNet = Math.round((resultatAvantIS - isAPayer) * 100) / 100
 
     const liasse = await db.liasseFiscale.update({
       where: { id },
@@ -582,6 +622,7 @@ export async function PUT(request: NextRequest) {
         totalCharges,
         resultatCourant,
         resultatNet,
+        deficitUtilise,
         baseImposableIS,
         isAPayer,
         impotSurSocietes: isAPayer,

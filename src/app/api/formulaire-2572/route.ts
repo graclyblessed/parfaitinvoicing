@@ -89,8 +89,9 @@ export async function POST(request: NextRequest) {
       where: { year: targetYear }
     })
 
-    // Use liasse result if available, otherwise use calculated result
-    const usedResult = liasse?.resultatCourant ?? result
+    // Use the liasse's taxable base (after past losses) if available, otherwise the calculated result.
+    // Previously resultatCourant was used, so past losses were ignored and IS was overstated.
+    const usedResult = liasse ? liasse.baseImposableIS : result
 
     // Fetch settings for company info
     const settings = await db.settings.findFirst()
@@ -98,8 +99,8 @@ export async function POST(request: NextRequest) {
     // IS Calculation
     const baseTauxReduit = Math.min(42500, Math.max(0, usedResult))
     const baseTauxNormal = Math.max(0, usedResult - 42500)
-    const isTauxReduit = baseTauxReduit * 0.15
-    const isTauxNormal = baseTauxNormal * 0.25
+    const isTauxReduit = Math.round(baseTauxReduit * 0.15 * 100) / 100
+    const isTauxNormal = Math.round(baseTauxNormal * 0.25 * 100) / 100
     const totalISBrut = isTauxReduit + isTauxNormal
 
     // Credits d'impôt

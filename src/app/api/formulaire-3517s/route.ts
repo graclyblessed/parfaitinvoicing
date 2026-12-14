@@ -59,6 +59,15 @@ export async function POST(request: NextRequest) {
     console.log(`Generating Formulaire 3517-S for fiscal year ${targetYear}`)
     console.log(`Date range: ${startDate.toISOString()} to ${endDate.toISOString()}`)
 
+    // Franchise en base (CGI art. 293 B): no VAT is collected or recovered, so there is
+    // no 3517-S to file. Previously VAT was computed anyway from category rates.
+    const regimeSettings = await db.settings.findFirst()
+    if ((regimeSettings?.vatRegime || 'franchise') === 'franchise') {
+      return NextResponse.json({
+        error: "La société est en franchise en base de TVA (Paramètres > régime TVA) : pas de déclaration 3517-S à déposer. Si vous êtes au réel, changez le régime dans les paramètres.",
+      }, { status: 400 })
+    }
+
     // 0. Sync category TVA rates first (ensures NULL values get updated)
     await syncCategoryTvaRates()
 
@@ -89,13 +98,27 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // BUG-004 FIX: TVA collectée from income transactions only when no matching invoice exists
-    // Build a set of (date, amount) tuples from invoices to detect duplicates
-    const invoiceSignatures = new Set<string>()
-    for (const inv of invoices) {
-      const invDate = new Date(inv.date)
-      const dateKey = `${invDate.getFullYear()}-${String(invDate.getMonth() + 1).padStart(2, '0')}-${String(invDate.getDate()).padStart(2, '0')}`
-      invoiceSignatures.add(`${dateKey}:${inv.totalTTC.toFixed(2)}`)
+    // An income transaction is the payment of an invoice when the amount matches an invoice
+    // dated up to 90 days before it (clients pay late). Each invoice matches one payment only.
+    // Previously the dates had to be identical, so most payments were counted a second time.
+    // Invoices from before the fiscal year are included so a December payment of a November
+    // invoice is not counted again.
+    const matchableInvoices = await db.invoice.findMany({
+      where: {
+        date: { gte: new Date(startDate.getTime() - 90 * 86400000), lte: endDate },
+        status: { not: 'cancelled' }
+      },
+      select: { id: true, date: true, totalTTC: true }
+    })
+    const usedInvoiceIds = new Set<string>()
+    const findMatchingInvoice = (amount: number, date: Date) => {
+      const d = new Date(date).getTime()
+      return matchableInvoices.find(inv =>
+        !usedInvoiceIds.has(inv.id) &&
+        Math.abs(inv.totalTTC - amount) < 0.01 &&
+        d >= new Date(inv.date).getTime() - 86400000 &&
+        d - new Date(inv.date).getTime() <= 90 * 86400000
+      )
     }
 
     const incomeTransactions = await db.transaction.findMany({
@@ -110,11 +133,11 @@ export async function POST(request: NextRequest) {
     console.log(`Found ${incomeTransactions.length} income transactions for TVA collectée`)
 
     for (const t of incomeTransactions) {
-      // BUG-004 FIX: Skip transactions that match an invoice (same date + amount)
-      const tDate = new Date(t.date)
-      const dateKey = `${tDate.getFullYear()}-${String(tDate.getMonth() + 1).padStart(2, '0')}-${String(tDate.getDate()).padStart(2, '0')}`
-      if (invoiceSignatures.has(`${dateKey}:${t.amount.toFixed(2)}`)) {
-        console.log(`Skipping duplicate income transaction: ${t.description} (${t.amount}) - matches invoice`)
+      // Skip payments of an invoice already counted above
+      const matched = findMatchingInvoice(Math.abs(t.amount), t.date)
+      if (matched) {
+        usedInvoiceIds.add(matched.id)
+        console.log(`Skipping income transaction: ${t.description} (${t.amount}) - payment of an invoice`)
         continue
       }
 
